@@ -1036,3 +1036,148 @@ kubernetes/worker-*-boot-update.log. This check did not validate a fresh install
 or the new script across reboot; those remain pending. The user requested
 publication to main, a fresh virtual cluster and full conformance afterward.
 The real OpenShift full suite continues independently with identical test code.
+
+## 2026-12-01 — Fake PCI carrier POC (manual bare-metal run; partial)
+
+Scope: replace the QEMU `igb` PF with an SR-IOV PF created by the vendored kubevirtci
+`fake-pci` (SR-IOV mode, `third_party/kubevirtci-vfio-gpu`), keeping `fake-iommu` for the
+GPU/DRA domain. Host: **bare metal** (`systemd-detect-virt --vm` = `none`), Ubuntu
+22.04, kernel 6.8.0-138-generic, headers for the running kernel. The host owner chose to
+run outside the QEMU/KVM guest default; `scripts/fake-pci-carrier.sh` now needs
+`FAKE_PCI_ALLOW_BARE_METAL=YES` for that (still requires `--pf` BDF and `--ack`).
+The steps below were typed by hand, not through `fake-pci-carrier.sh up`.
+
+| Item | State |
+| --- | --- |
+| `fake-pci` SR-IOV mode, `fake-pci-nic` build (second module name) | built, loaded |
+| `fake-iommu` build on non-RHEL kernel | built after local `compat.h` fix, loaded (see `NOTICE.md`) |
+| GPU fake devices on domain `faca` get an IOMMU group | runtime observed (`iommu_group` 0) |
+| `vfio-pci` bind of the GPU devices | not tested |
+| NIC PF `facb:00:00.0` (`8086:10c9`, class 0x0200, 7 VFs) binds `mock_smartnic_pf` | runtime observed (dmesg: "mock PCI carrier ready") |
+| `sriov_numvfs=2` on the fake bus; `facb:00:01.0/.1` (`8086:10ca`) bind `mock_smartnic_vf` | runtime observed |
+| Switchdev mode, representors `msnicr0/1` UP | runtime observed |
+| Direct TC redirect, `in_hw`, packet counters, negative control (`tc-smoke.sh` equivalent) | not tested |
+| `fake-iommu` on the NIC domain, `vfio-pci` bind of the PF, libvirt `<hostdev>` VM | not tested |
+| Guest sees the SR-IOV capability / can run the mock driver | not tested; expected hidden by QEMU VFIO |
+| Operator / CNI / OVS offload on this carrier | not tested |
+
+Notes: `igb` auto-probes the PF and fails with -5 (no BAR); ACPI "can't derive routing for
+PCI INT A" messages are expected noise. udev renamed `msnicp0`/`msnicv*` to predictable
+names; representors kept `msnicr*`. `fake-iommu` serves a single `target_domain`, so GPU
+and NIC hostdevs cannot be passed through at the same time with the current modules.
+
+### 2026-12-01 — kubevirtci node loader for the fake NIC (implemented; not run)
+
+Design from reading kubevirtci `vfio-gpu-provider` and dra-example-driver
+`demo/vfio-gpu`: kubevirtci copies the fake modules to `/tmp/fake-vfio` on each worker
+VM over `cluster-up/ssh.sh`, builds them there and binds with `vfio-pci/new_id` by
+vendor/device ID. The NIC loader differs on purpose: exact-BDF bind (`new_id` would
+claim every `8086:10c9`, including real/QEMU igb NICs) and an explicit
+`allow_unsafe_interrupts` opt-in that `down` restores.
+
+| Item | State |
+| --- | --- |
+| `scripts/fake-pci-carrier.sh --passthrough --allow-unsafe-interrupts` (fake-iommu on the NIC domain, `fake_pci_nic`, exact-BDF `vfio-pci`, no VFs/mock driver) | implemented; syntax/shellcheck/static tests only |
+| `scripts/fake-pci-kubevirtci.sh` (stages the script + pinned sources to `/tmp/fake-nic` on one `k8s-*` node via `ssh.sh`) | implemented; argument refusals unit-tested |
+| Run on a kubevirtci node, KubeVirt `permittedHostDevices`, VMI Running, hostdev in launcher libvirt XML | not tested |
+| GPU/DRA and NIC fakes on one node | blocked: `fake-iommu` serves one `target_domain` |
+
+Local check: `python3 -m unittest discover -s tests` — 37 tests, 1 failure
+(`test_boot_brings_up_only_the_selected_pf_uplink`, macOS `find -printf`, unrelated),
+1 skipped. `scripts/ci.sh local` was not run.
+
+### 2026-12-01 — KubeVirt VMI with the fake NIC as hostdev (observed, user-reported)
+
+Run by hand on an existing kubevirtci `k8s-*` cluster (single node, default ~5 GiB RAM),
+using the commands from the runbook; output below was pasted by the operator, not
+captured by the scripts. Whether `scripts/fake-pci-kubevirtci.sh up` itself ran is not
+recorded here; the node had `fake.nvidia.com/sriov_nic` allocatable.
+
+| Item | State |
+| --- | --- |
+| KubeVirt `HostDevices` feature gate had to be enabled in the KubeVirt CR | done (VMI was rejected before) |
+| `permittedHostDevices` `8086:10c9` -> `fake.nvidia.com/sriov_nic`; node lists the resource | runtime observed |
+| VMI scheduling | needed `resources.overcommitGuestOverhead: true`: VFIO adds ~1 GiB to the launcher overhead (`memoryOverhead` 1351616417 B) and the node had ~1.1 GiB free |
+| libvirt XML in `virt-launcher-fakenic-vmi-*` (`virsh dumpxml default_fakenic-vmi`) has `<hostdev mode='subsystem' type='pci' managed='no'>`, `driver vfio`, source `domain=0xfacb bus=0x00 slot=0x00 function=0x0`, guest address `0000:08:00.0` | runtime observed |
+| VMI phase `Running` | not recorded in the pasted output; confirm with `kubectl get vmi fakenic-vmi` |
+| Guest sees `8086:10c9`; SR-IOV capability visible to the guest; guest mock driver / VFs | not tested |
+| Teardown (`down`, KubeVirt CR restore) | not tested |
+
+### 2026-12-01 — node-level mock SmartNIC on a kubevirtci node (implemented; not run)
+
+`scripts/fake-pci-kubevirtci.sh --mode mock [--vfs N]` stages `driver/` too and runs
+`fake-pci-carrier.sh` without `--passthrough` on the node: `fake_pci_nic` +
+`mock_smartnic`, exact-BDF bind, optional VFs. `fake-pci-carrier.sh` now also brings up
+only the selected PF's uplink (needed by the operator's carrier-based discovery). A PF is
+either passed to vfio-pci (passthrough) or owned by the mock driver: preflight refuses an
+existing BDF, so `down` of one mode is required before `up` of the other.
+
+| Item | State |
+| --- | --- |
+| `--mode mock`, uplink admin-up, argument refusals | implemented; static/unit tests only |
+| Mock PF/VF/switchdev/TC on a kubevirtci node (`el9/el10` kernel) | not tested |
+| SR-IOV Network Operator / Multus / device plugin / ovs-cni on this cluster | not checked; `setup-worker.sh` still requires an attested QEMU igb PF, so it cannot yet prepare the fake PF |
+
+QEMU monitor `info pci` in the launcher (operator-reported): the guest sees
+`Bus 8, device 0, function 0: Ethernet controller: PCI device 8086:10c9`, subsystem
+`8086:10c9`, id `ua-hostdevice-nic0`, no BARs listed. Runtime observed. Whether the SR-IOV
+extended capability is visible to the guest is still not tested (needs guest sysfs/config
+read); `info pci` does not show capabilities.
+
+## Operator discovery of the fake-PCI PF (2026-12-01)
+
+- Implemented and built: `scripts/operator-discovery-check.sh` (read-only) and the
+  `check` action of `scripts/fake-pci-kubevirtci.sh`. Local unit tests pass; the single
+  `scripts/ci.sh local` failure is the pre-existing macOS `find -printf` test.
+- Source reading only (not runtime): sriov-network-operator master, `DiscoverSriovDevices()`
+  in `pkg/host/internal/sriov/sriov.go`. It requires PCI class 0x02, not a VF, a supported
+  vendor/device (`8086 10c9 10ca` is in the default list; otherwise `DEV_MODE`), a bound
+  driver and a netdev under the PCI address. The operator code has no `igb`-specific logic;
+  `mock_smartnic_pf`/`_vf` appear only in the e2e test driver lists (`test/util/cluster`).
+- Not tested: the check script on a node, and any run of the operator against the fake PF.
+  The operator stack is not installed on the kubevirtci cluster.
+
+## kubevirtci node01: mock SmartNIC on the fake PCI PF (2026-12-01, user-run)
+
+Run by the user on the kubevirtci host through `scripts/fake-pci-kubevirtci.sh` (provider
+`k8s-1.36`, node `node01`, kernel `5.14.0-765.el9.x86_64`).
+
+- Runtime observed: `up --mode mock --vfs 2` bound `facb:00:00.0` to `mock_smartnic_pf` and
+  VFs `facb:00:01.0`/`facb:00:01.1` to `mock_smartnic_vf`; `check` reported every discovery
+  condition PASS; `devlink` showed `mode switchdev`, physical port `msnicp0` and pcivf
+  representors `msnicr0`/`msnicr1`; all msnic netdevs UP,LOWER_UP.
+- `down` was refused by the pf-guard because `ovs-vsctl` existed but OVSDB was not running
+  (expected guard behaviour). The node image ships `openvswitch2.16`; `openvswitch3.5` conflicts.
+- Operator installed (Helm, cert-manager); webhook certificates had to be created separately.
+  The NetworkAttachmentDefinition CRD (Multus) was missing at first.
+- Applying the switchdev policy made the config daemon write the ovs-vswitchd hw-offload
+  drop-in and reboot the node (k8s plugin `ovsServiceStateUpdate`, source reading). The
+  reboot removed the non-persistent fake PF; pods then stayed Pending on
+  `Insufficient openshift.io/mock_smartnic`.
+- Implemented, not runtime tested: the carrier records `BOOT_ID`; only `up` removes state
+  from an earlier boot, and only when neither module is loaded and the PF is absent.
+- Runtime observed after the reboot and a fresh `up --mode mock`: the operator configured the
+  fake PF itself. NodeState `sync=Succeeded`, `sriov_numvfs=2`, devlink `mode switchdev`,
+  representors renamed by the operator to `msnicp0_0`/`msnicp0_1`, node allocatable
+  `openshift.io/mock_smartnic=2`, and operator-managed OVS 2.16.8 bridge `br-facb_00_00.0`
+  with uplink `msnicp0`.
+- Pods requested `openshift.io/mock_smartnic` but got no `net1`: Multus (`kube-multus-ds`)
+  was not installed, so kubelet called flannel directly.
+- kubevirtci's embedded Multus v3.8 manifest failed with `unsupported CNI result version
+  "1.0.0"` (the operator's ovs-cni NAD uses cniVersion 1.0.0). Replaced with upstream Multus
+  v4.3.2 thin (`deployments/multus-daemonset.yml`, image pinned to `v4.3.2`).
+- Runtime observed: with Multus v4, ovs-cni attached both representors; `ovs-vsctl show`
+  lists `msnicp0_0`, `msnicp0_1` and uplink `msnicp0` on `br-facb_00_00.0`. A pod's device
+  plugin allocation was `facb:00:01.0`.
+- Runtime passed (pod traffic and offload): pod `mock-ovs-a` (`net1` 198.19.0.46, VF
+  `facb:00:01.0`) to `mock-ovs-b` (198.19.0.45) ICMP 10/10, 0 lost. During a background UDP
+  run, `ovs-appctl dpctl/dump-flows -m` showed four flows (ARP and IPv4, both directions
+  between `msnicp0_0` and `msnicp0_1`) with `offloaded:yes, dp:tc`; every representor flower
+  rule was `in_hw in_hw_count 1` with a single mirred redirect to the peer representor; the
+  IPv4 rules counted 594/595 packets as `Sent hardware` and `Sent software 0`. OVS was the
+  node image's 2.16.8. Earlier `Rejected flower ... -95 (no extack)` messages (no new ones
+  during the run) are rules the engine refuses by design; with `tc-policy=none` the kernel
+  passes extack to drivers only for skip_sw rules, so the reason is not printed.
+- UDP probe a to b with `--count 6000 --deadline 60`: sent 5924, received 5924, lost 0 in
+  60.007 s; exit status 1 because the deadline ended before all 6000 were sent.
+- ICMP b to a (198.19.0.45 to 198.19.0.46): 10/10, 0 lost.
